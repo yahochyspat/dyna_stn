@@ -1,14 +1,16 @@
-// main.cpp - симуляция Dyna-STN: базовый сценарий (12 слотов, DT=600 с) и сравнение стратегий S1-S4.
-// Сборка: g++ src/main.cpp -std=c++17 -O2 -Wall -Wextra -o dyna_stn && ./dyna_stn
-// Затем:  python3 plot_dyna_stn.py && python3 plot_strategy_comparison.py
+// main.cpp - симуляция Dyna-STN: базовый сценарий (12 слотов, DT=600 с) и сравнение стратегий S1-S5.
+// Сборка: g++ src/main.cpp -std=c++17 -O2 -Wall -Wextra -o dyna_stn 
+// ./dyna_stn
+// Затем:  python3 plot_dyna_stn.py
+// python3 plot_strategy_comparison.py
 //
 // Структура проекта (все модули - заголовочные, единица трансляции одна):
 //   model.hpp    - константы, геометрия, угол места, спутники (эфемериды), виртуальные узлы, Iridium
-//   binding.hpp  - интерфейс IBindingStrategy и стратегии привязки SID -> VID (S1-S4)
+//   binding.hpp  - интерфейс IBindingStrategy и стратегии привязки SID -> VID (S1-S5)
 //   ddtm.hpp     - MapServer, протокол Algorithm 1, миграции (DDTMPlane)
 //   ospf.hpp     - имитация OSPF (LSDB, Dijkstra, время сходимости)
 //   metrics.hpp  - O(Q), TopoMetrics, CSV, сводные таблицы стратегий и генератор графиков
-//   tests.hpp    - 7 модульных тестов
+//   tests.hpp    - 8 модульных тестов
 
 #include <iostream>
 #include <iomanip>
@@ -25,7 +27,7 @@
 #include "metrics.hpp"
 #include "tests.hpp"
 
-// Универсальный прогон одной стратегии привязки в заданном сценарии (используется для S1-S3, далее S4-S5)
+// Универсальный прогон одной стратегии привязки в заданном сценарии (S1-S5)
 static StrategySummary runStrategyExperiment(const std::string& scenario,
                                              std::shared_ptr<IBindingStrategy> strategy,
                                              int nSlots,
@@ -177,10 +179,11 @@ int main() {
     auto t5 = testHysteresisTTTStrategy();
     auto t6 = testPredictiveMaxRSTStrategy();
     auto t7 = testLinkQualityOSPFAwareStrategy();
+    auto t8 = testOptimalHungarianStrategy();
     std::cout << t1.details << t2.details << t3.details
-              << t4.details << t5.details << t6.details << t7.details;
-    bool allTests = t1.passed && t2.passed && t3.passed
-                 && t4.passed && t5.passed && t6.passed && t7.passed;
+              << t4.details << t5.details << t6.details << t7.details << t8.details;
+    bool allTests = t1.passed && t2.passed && t3.passed && t4.passed
+                 && t5.passed && t6.passed && t7.passed && t8.passed;
     std::cout << (allTests ? "[ALL UNIT TESTS PASSED]\n" : "[UNIT TESTS FAILED]\n");
     std::cout << std::string(55, '-') << "\n\n";
     assert(allTests);
@@ -356,7 +359,7 @@ int main() {
     writePlotScript(csvFile);
     std::cout << "  CSV written to " << csvFile << "\n";
 
-    // ===================== Сравнительный прогон стратегий S1-S4 =====================
+    // ===================== Сравнительный прогон стратегий S1-S5 =====================
     // Проводим сравнение по полному орбитальному витку (T_orb = 6900 с) в двух режимах:
     //   1) FullOrbit_DT30_SamePlane (DT = 30 с, 230 слотов, samePlaneOnly = true)
     //   2) FullOrbit_DT60_Free3D    (DT = 60 с, 115 слотов, samePlaneOnly = false)
@@ -364,7 +367,8 @@ int main() {
         std::make_shared<GreedyNearestStrategy>(),
         std::make_shared<HysteresisTTTStrategy>(0.15, 2, C::theta_min),
         std::make_shared<PredictiveMaxRSTStrategy>(60.0, 0.35, 0.85, C::theta_min, 10.0),
-        std::make_shared<LinkQualityOSPFAwareStrategy>(0.35, 0.45, 0.20, 0.12, 0.75, C::theta_min)
+        std::make_shared<LinkQualityOSPFAwareStrategy>(0.35, 0.45, 0.20, 0.12, 0.75, C::theta_min),
+        std::make_shared<OptimalHungarianStrategy>(1.0, 0.50, 0.35, 100.0, C::theta_min)
     };
 
     const std::string compSlotsFile   = "strategy_slots.csv";
@@ -385,8 +389,8 @@ int main() {
         allRows.push_back(r);
     }
 
-    printStrategyTable("S1-S4 Comparison: Full Orbit (DT=30 s, 230 slots, samePlaneOnly=true)", samePlaneRows);
-    printStrategyTable("S1-S4 Comparison: Full Orbit (DT=60 s, 115 slots, samePlaneOnly=false)", free3DRows);
+    printStrategyTable("S1-S5 Comparison: Full Orbit (DT=30 s, 230 slots, samePlaneOnly=true)", samePlaneRows);
+    printStrategyTable("S1-S5 Comparison: Full Orbit (DT=60 s, 115 slots, samePlaneOnly=false)", free3DRows);
 
     writeStrategySummaryCSV(compSummaryFile, allRows);
     std::cout << "\n  Comparison summary written to " << compSummaryFile << "\n"

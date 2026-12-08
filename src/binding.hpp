@@ -1,11 +1,12 @@
 // binding.hpp - интерфейс IBindingStrategy и стратегии динамической привязки SID -> VID.
 //
 // Единственное место, где реализуется выбор "какой спутник обслуживает какой виртуальный узел".
-// Реализованы стратегии S1-S4 (S5 Hungarian добавляется сюда же как наследник IBindingStrategy):
+// Реализованы все 5 стратегий динамической привязки S1-S5 (наследники IBindingStrategy):
 //   * S1 GreedyNearestStrategy       - базовая Dyna-STN (3D Voronoi, глобальное жадное 1-к-1);
 //   * S2 HysteresisTTTStrategy       - гистерезис по расстоянию + Time-to-Trigger (3GPP Rel-16 CHO);
 //   * S3 PredictiveMaxRSTStrategy    - предиктивная по остаточному времени обслуживания (Max-RST);
-//   * S4 LinkQualityOSPFAwareStrategy - учет качества ISL (U_total), стабильности OSPF и стоимости Tm.
+//   * S4 LinkQualityOSPFAwareStrategy - учет качества ISL (U_total), стабильности OSPF и стоимости Tm;
+//   * S5 OptimalHungarianStrategy    - глобально оптимальное двудольное паросочетание (Венгерский алгоритм).
 #pragma once
 
 #include <vector>
@@ -661,6 +662,168 @@ public:
 
         // Фаза 3: резервное сопоставление по расстоянию для VN без видимого свободного спутника
         greedyAssignRemainingByDistance(ctx, satUsed, vnUsed, plan);
+        return plan;
+    }
+};
+
+// ===================== S5: Optimal Bipartite Matching (Hungarian / Kuhn-Munkres) =====================
+//
+// Точный решатель задачи о назначениях (Linear Assignment Problem) за O(K^3), K = max(n, m).
+// Принимает прямоугольную матрицу стоимостей cost[n][m] и возвращает вектор размера n,
+// где ans[i] = индекс назначенного столбца j in [0, m) либо -1, если строка i осталась
+// без реального столбца (возможно при n > m).
+inline std::vector<int> hungarianMinCost(const std::vector<std::vector<double>>& cost) {
+    const int n = static_cast<int>(cost.size());
+    if (n == 0) return {};
+    const int m = static_cast<int>(cost[0].size());
+    if (m == 0) return std::vector<int>(static_cast<size_t>(n), -1);
+
+    const int K = std::max(n, m);
+    // Дополнение нулями до квадратной матрицы K x K сохраняет точный оптимум для любых n, m
+    std::vector<std::vector<double>> a(static_cast<size_t>(K + 1),
+                                       std::vector<double>(static_cast<size_t>(K + 1), 0.0));
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < m; ++j)
+            a[static_cast<size_t>(i + 1)][static_cast<size_t>(j + 1)] = cost[static_cast<size_t>(i)][static_cast<size_t>(j)];
+
+    std::vector<double> u(static_cast<size_t>(K + 1), 0.0);
+    std::vector<double> v(static_cast<size_t>(K + 1), 0.0);
+    std::vector<int>    p(static_cast<size_t>(K + 1), 0);
+    std::vector<int>    way(static_cast<size_t>(K + 1), 0);
+
+    for (int i = 1; i <= K; ++i) {
+        p[0] = i;
+        int j0 = 0;
+        std::vector<double> minv(static_cast<size_t>(K + 1), std::numeric_limits<double>::infinity());
+        std::vector<bool>   used(static_cast<size_t>(K + 1), false);
+        do {
+            used[static_cast<size_t>(j0)] = true;
+            int i0 = p[static_cast<size_t>(j0)];
+            int j1 = 0;
+            double delta = std::numeric_limits<double>::infinity();
+            for (int j = 1; j <= K; ++j) {
+                if (!used[static_cast<size_t>(j)]) {
+                    double cur = a[static_cast<size_t>(i0)][static_cast<size_t>(j)]
+                               - u[static_cast<size_t>(i0)]
+                               - v[static_cast<size_t>(j)];
+                    if (cur < minv[static_cast<size_t>(j)]) {
+                        minv[static_cast<size_t>(j)] = cur;
+                        way[static_cast<size_t>(j)]  = j0;
+                    }
+                    if (minv[static_cast<size_t>(j)] < delta) {
+                        delta = minv[static_cast<size_t>(j)];
+                        j1    = j;
+                    }
+                }
+            }
+            for (int j = 0; j <= K; ++j) {
+                if (used[static_cast<size_t>(j)]) {
+                    u[static_cast<size_t>(p[static_cast<size_t>(j)])] += delta;
+                    v[static_cast<size_t>(j)] -= delta;
+                } else {
+                    minv[static_cast<size_t>(j)] -= delta;
+                }
+            }
+            j0 = j1;
+        } while (p[static_cast<size_t>(j0)] != 0);
+
+        do {
+            int j1 = way[static_cast<size_t>(j0)];
+            p[static_cast<size_t>(j0)] = p[static_cast<size_t>(j1)];
+            j0 = j1;
+        } while (j0 != 0);
+    }
+
+    std::vector<int> ans(static_cast<size_t>(n), -1);
+    for (int j = 1; j <= K; ++j) {
+        if (p[static_cast<size_t>(j)] >= 1 && p[static_cast<size_t>(j)] <= n && j <= m) {
+            ans[static_cast<size_t>(p[static_cast<size_t>(j)] - 1)] = j - 1;
+        }
+    }
+    return ans;
+}
+
+// Стратегия S5: глобальная минимизация суммарной стоимости привязки по всей группировке
+// с помощью Венгерского алгоритма (Kuhn-Munkres, O(N^3)):
+//   C(v_j, s_i) = wDist * d(s_i, c_j) / d_vis_max
+//               + migPenalty * I[s_i != prevBound(v_j)] * (Tm(v_j) / Tm_ref)
+//               + crossPlanePenalty * I[plane(s_i) != plane(v_j)]
+//               + outOfVisPenalty * I[theta(s_i, v_j) < minElevRad]
+// Недопустимые пары (другая плоскость при samePlaneOnly == true) получают стоимость FORBIDDEN.
+// В отличие от жадных стратегий S1-S4, S5 находит точный глобальный оптимум без "голодания" VN.
+class OptimalHungarianStrategy : public IBindingStrategy {
+public:
+    double wDist;             // вес нормированного 3D-расстояния d(s_i, c_j) / d_vis_max
+    double migPenalty;        // коэффициент штрафа за миграцию (масштабируется на Tm / Tm_ref)
+    double crossPlanePenalty; // штраф за межплоскостную привязку при samePlaneOnly == false
+    double outOfVisPenalty;   // жесткий штраф за выход за пределы конуса видимости (theta < theta_min)
+    double minElevRad;        // минимальный угол места видимости, рад
+
+    explicit OptimalHungarianStrategy(double wDist_ = 1.0,
+                                      double migPenalty_ = 0.50,
+                                      double crossPlanePenalty_ = 0.35,
+                                      double outOfVisPenalty_ = 100.0,
+                                      double minElevRad_ = C::theta_min)
+        : wDist(wDist_),
+          migPenalty(migPenalty_),
+          crossPlanePenalty(crossPlanePenalty_),
+          outOfVisPenalty(outOfVisPenalty_),
+          minElevRad(minElevRad_) {}
+
+    std::string name() const override { return "S5_OptimalHungarian"; }
+
+    // Аналитическая максимальная хорда на орбите R_orb на границе конуса видимости minElevRad
+    static double maxVisibleChord_km(double minElevRad) {
+        double cosArg = std::max(-1.0, std::min(1.0, (C::Re / C::R_orb) * std::cos(minElevRad)));
+        double psiMax = std::max(1e-6, std::acos(cosArg) - minElevRad);
+        return 2.0 * C::R_orb * std::sin(0.5 * psiMax);
+    }
+
+    BindingPlan computeBinding(const BindingContext& ctx) override {
+        const auto& sats = ctx.sats;
+        const auto& vns  = ctx.vns;
+        const size_t n = vns.size();
+        const size_t m = sats.size();
+        if (n == 0 || m == 0) return {};
+
+        constexpr double FORBIDDEN = 1e9;
+        const double dRef = maxVisibleChord_km(minElevRad);
+
+        std::vector<std::vector<double>> cost(n, std::vector<double>(m, FORBIDDEN));
+        for (size_t vi = 0; vi < n; ++vi) {
+            SID curSID;
+            auto pit = ctx.prevBound.find(vns[vi].vid);
+            if (pit != ctx.prevBound.end()) curSID = pit->second;
+            double migNorm = LinkQualityOSPFAwareStrategy::estimateMigNorm(ctx, vns[vi].vid);
+
+            for (size_t si = 0; si < m; ++si) {
+                if (ctx.samePlaneOnly && sats[si].plane != vns[vi].plane) {
+                    cost[vi][si] = FORBIDDEN;
+                    continue;
+                }
+                double d  = sats[si].pos.dist(vns[vi].ctr);
+                double el = elevationAngle(sats[si].pos, vns[vi].ctr);
+
+                double c = wDist * (d / dRef);
+                if (el < minElevRad) c += outOfVisPenalty;
+                if (!curSID.empty() && curSID != sats[si].sid) {
+                    c += migPenalty * migNorm;
+                }
+                if (sats[si].plane != vns[vi].plane) {
+                    c += crossPlanePenalty;
+                }
+                cost[vi][si] = c;
+            }
+        }
+
+        std::vector<int> assign = hungarianMinCost(cost);
+        BindingPlan plan;
+        for (size_t vi = 0; vi < n; ++vi) {
+            int si = assign[vi];
+            if (si >= 0 && si < static_cast<int>(m) && cost[vi][static_cast<size_t>(si)] < FORBIDDEN * 0.5) {
+                plan[vns[vi].vid] = sats[static_cast<size_t>(si)].sid;
+            }
+        }
         return plan;
     }
 };

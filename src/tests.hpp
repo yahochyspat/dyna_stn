@@ -494,3 +494,151 @@ inline UnitTestResult testLinkQualityOSPFAwareStrategy() {
         << " -> " << (all ? "PASS" : "FAIL") << "\n";
     return {all, rpt.str()};
 }
+
+inline UnitTestResult testOptimalHungarianStrategy() {
+    ISL::Lv_ref = Lv_km();
+
+    // (a) Точность решателя hungarianMinCost на классической матрице 3x3 и прямоугольной 2x3:
+    //     жадный алгоритм выбирает (0,0)=1 + (1,1)=4 + (2,2)=9 = 14 (или 1+6+8=15),
+    //     а Венгерский алгоритм находит оптимум (0,1)=2 + (1,0)=3 + (2,2)=5 = 10.
+    std::vector<std::vector<double>> m3 = {
+        {1.0, 2.0, 9.0},
+        {3.0, 4.0, 8.0},
+        {8.0, 9.0, 5.0}
+    };
+    auto a3 = hungarianMinCost(m3);
+    double sum3 = m3[0][static_cast<size_t>(a3[0])]
+                + m3[1][static_cast<size_t>(a3[1])]
+                + m3[2][static_cast<size_t>(a3[2])];
+    bool solverOK = (a3.size() == 3 && std::abs(sum3 - 10.0) < 1e-9);
+
+    // Прямоугольная 2x3 (n < m) и 3x2 (n > m)
+    std::vector<std::vector<double>> m23 = {{10.0, 2.0, 5.0}, {4.0, 1.0, 9.0}};
+    auto a23 = hungarianMinCost(m23);
+    double sum23 = m23[0][static_cast<size_t>(a23[0])] + m23[1][static_cast<size_t>(a23[1])];
+    solverOK &= (a23.size() == 2 && std::abs(sum23 - 6.0) < 1e-9);
+
+    std::vector<std::vector<double>> m32 = {{1.0, 5.0}, {2.0, 3.0}, {9.0, 8.0}};
+    auto a32 = hungarianMinCost(m32);
+    solverOK &= (a32.size() == 3 && a32[0] == 0 && a32[1] == 1 && a32[2] == -1);
+
+    // (b) Глобальный оптимум против жадного S1 в геометрии орбиты (оба варианта видимы):
+    //     VID_0=0 deg, VID_1=6 deg; SID_0=2 deg, SID_1=-10 deg.
+    //     S1 (жадный) берет кратчайшее ребро SID_0->VID_0 (2 deg), оставляя SID_1->VID_1 (16 deg) -> сумма ~18 deg.
+    //     S5 (Венгерский) берет SID_0->VID_1 (4 deg) + SID_1->VID_0 (10 deg) -> сумма ~14 deg (строго меньше).
+    auto posAtDeg = [](double deg) -> Vec3 {
+        double a = deg * C::PI / 180.0;
+        return {C::R_orb * std::cos(a), C::R_orb * std::sin(a), 0.0};
+    };
+
+    std::vector<VirtualNode> vOpt(2);
+    vOpt[0].vid = "VID_0"; vOpt[0].plane = 0; vOpt[0].idx = 0; vOpt[0].ctr = posAtDeg(0.0);
+    vOpt[1].vid = "VID_1"; vOpt[1].plane = 0; vOpt[1].idx = 1; vOpt[1].ctr = posAtDeg(6.0);
+    std::vector<Satellite> sOpt(2);
+    sOpt[0].sid = "SID_0"; sOpt[0].plane = 0; sOpt[0].idx = 0; sOpt[0].pos = posAtDeg(2.0);
+    sOpt[1].sid = "SID_1"; sOpt[1].plane = 0; sOpt[1].idx = 1; sOpt[1].pos = posAtDeg(-10.0);
+    std::vector<VLink> emptyLinks;
+
+    auto vGreedy = vOpt;
+    DDTMPlane dG, dH;
+    dG.setStrategy(std::make_shared<GreedyNearestStrategy>());
+    dH.setStrategy(std::make_shared<OptimalHungarianStrategy>());
+    dG.runSlot(1, 0.0, vGreedy, sOpt, emptyLinks, true);
+    dH.runSlot(1, 0.0, vOpt,    sOpt, emptyLinks, true);
+
+    bool lapOptOK = (vGreedy[0].bound == "SID_0" && vGreedy[1].bound == "SID_1")
+                 && (vOpt[0].bound    == "SID_1" && vOpt[1].bound    == "SID_0");
+
+    // (c) Глобальное избежание нарушений видимости (0 OutVis против 1 у S1):
+    //     VID_0=0 deg, VID_1=10 deg; SID_0=2 deg, SID_1=-15 deg.
+    //     Жадный назначает SID_1->VID_1 (25 deg > 18.28 deg -> вне видимости!),
+    //     Венгерский назначает SID_0->VID_1 (8 deg) и SID_1->VID_0 (15 deg) -> оба видимы.
+    std::vector<VirtualNode> vVis(2);
+    vVis[0].vid = "VID_0"; vVis[0].plane = 0; vVis[0].idx = 0; vVis[0].ctr = posAtDeg(0.0);
+    vVis[1].vid = "VID_1"; vVis[1].plane = 0; vVis[1].idx = 1; vVis[1].ctr = posAtDeg(10.0);
+    std::vector<Satellite> sVis(2);
+    sVis[0].sid = "SID_0"; sVis[0].plane = 0; sVis[0].idx = 0; sVis[0].pos = posAtDeg(2.0);
+    sVis[1].sid = "SID_1"; sVis[1].plane = 0; sVis[1].idx = 1; sVis[1].pos = posAtDeg(-15.0);
+
+    DDTMPlane dVis;
+    dVis.setStrategy(std::make_shared<OptimalHungarianStrategy>());
+    dVis.runSlot(1, 0.0, vVis, sVis, emptyLinks, true);
+    bool visAvoidOK = (vVis[0].bound == "SID_1" && vVis[1].bound == "SID_0")
+                   && isSatVisibleToVN(sVis[1].pos, vVis[0].ctr)
+                   && isSatVisibleToVN(sVis[0].pos, vVis[1].ctr);
+
+    // (d) Учет точной стоимости миграции (prevRS + prevLinkCount):
+    //     при пустом роутере (RIB=0, links=0) S5 мигрирует к более близкому SID_ALT,
+    //     при загруженном роутере (RIB=65, links=4) штраф за миграцию перевешивает -> удержание SID_CUR.
+    auto runMigCase = [&](bool heavyRouter) -> SID {
+        std::vector<VirtualNode> mv(1);
+        mv[0].vid = "VID_M"; mv[0].plane = 0; mv[0].idx = 0; mv[0].ctr = posAtDeg(0.0);
+        std::vector<Satellite> ms(2);
+        ms[0].sid = "SID_CUR"; ms[0].plane = 0; ms[0].idx = 0; ms[0].pos = posAtDeg(0.0);
+        ms[1].sid = "SID_ALT"; ms[1].plane = 0; ms[1].idx = 1; ms[1].pos = posAtDeg(-25.0);
+
+        DDTMPlane dm;
+        dm.setStrategy(std::make_shared<OptimalHungarianStrategy>(1.0, 0.50, 0.35, 100.0, C::theta_min));
+        dm.runSlot(1, 0.0, mv, ms, emptyLinks, true); // первичная привязка -> SID_CUR
+
+        RouterState rs;
+        if (heavyRouter) {
+            for (int i = 0; i < 65; ++i) rs.rib["V_" + std::to_string(i)] = {"N", 1.0};
+            rs.updateFIBFromRIB();
+        }
+        dm.vidRS["VID_M"] = rs;
+        dm.vidLinkCount["VID_M"] = heavyRouter ? 4 : 0;
+
+        // Слот 2: SID_CUR на +11 deg (d/dRef ~ 0.59), SID_ALT на -3 deg (d/dRef ~ 0.16);
+        // выигрыш ~0.43 лежит между lightPen (~0.18) и heavyPen (~0.48)
+        ms[0].pos = posAtDeg(11.0);
+        ms[1].pos = posAtDeg(-3.0);
+        dm.runSlot(2, 60.0, mv, ms, emptyLinks, true);
+        return mv[0].bound;
+    };
+    bool migCostOK = (runMigCase(false) == "SID_ALT" && runMigCase(true) == "SID_CUR");
+
+    // (e) Межплоскостной штраф в режиме Free 3D:
+    //     при небольшом преимуществе чужой плоскости выбирается своя, но при потере видимости своей
+    //     выбирается видимый спутник соседней плоскости.
+    std::vector<VirtualNode> vPl(1);
+    vPl[0].vid = "VID_P"; vPl[0].plane = 0; vPl[0].idx = 0; vPl[0].ctr = posAtDeg(0.0);
+    std::vector<Satellite> sPl(2);
+    sPl[0].sid = "SID_SAME";  sPl[0].plane = 0; sPl[0].idx = 0; sPl[0].pos = posAtDeg(5.0);
+    sPl[1].sid = "SID_CROSS"; sPl[1].plane = 1; sPl[1].idx = 0; sPl[1].pos = posAtDeg(2.0);
+    DDTMPlane dPl;
+    dPl.setStrategy(std::make_shared<OptimalHungarianStrategy>(1.0, 0.50, 0.35, 100.0, C::theta_min));
+    dPl.runSlot(1, 0.0, vPl, sPl, emptyLinks, false);
+    bool planePrefOK = (vPl[0].bound == "SID_SAME");
+    // Теперь SID_SAME выходит из видимости (25 deg), а SID_CROSS видим (2 deg) -> переход на SID_CROSS
+    sPl[0].pos = posAtDeg(25.0);
+    dPl.runSlot(2, 60.0, vPl, sPl, emptyLinks, false);
+    planePrefOK &= (vPl[0].bound == "SID_CROSS");
+
+    // (f) Валидация контракта на полной группировке Iridium 6x11 в обоих режимах (Same-Plane и Free 3D)
+    bool fullOK = true;
+    for (bool samePlane : {true, false}) {
+        auto fullSats   = buildIridium();
+        auto fullVNs    = buildVNs(fullSats);
+        auto fullVLinks = buildVLinks(C::M, C::N);
+        DDTMPlane dFull;
+        dFull.setStrategy(std::make_shared<OptimalHungarianStrategy>());
+        for (int t = 1; t <= 6; ++t) {
+            double now = t * 60.0;
+            for (auto& s : fullSats) s.update(now);
+            dFull.runSlot(t, now, fullVNs, fullSats, fullVLinks, samePlane);
+            if (dFull.fn_sum != C::M * C::N) fullOK = false;
+        }
+    }
+
+    bool all = solverOK && lapOptOK && visAvoidOK && migCostOK && planePrefOK && fullOK;
+    std::ostringstream rpt;
+    rpt << "  [Test 8: S5 OptimalHungarian] solver=" << (solverOK ? "PASS" : "FAIL")
+        << " lapOpt=" << (lapOptOK ? "PASS" : "FAIL")
+        << " visAvoid=" << (visAvoidOK ? "PASS" : "FAIL")
+        << " migCost=" << (migCostOK ? "PASS" : "FAIL")
+        << " planePen=" << (planePrefOK ? "PASS" : "FAIL")
+        << " full6x11=" << (fullOK ? "PASS" : "FAIL")
+        << " -> " << (all ? "PASS" : "FAIL") << "\n";
+    return {all, rpt.str()};
+}
